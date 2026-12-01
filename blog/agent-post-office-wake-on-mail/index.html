@@ -1,0 +1,410 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>A Post Office for AI Agents: Wake-on-Mail and Safe Retries</title><link rel="canonical" href="https://pandabb3356.github.io/blog/agent-post-office-wake-on-mail/"><meta name="description" content="Delivering messages between AI agents that sleep, hand over and retry: wake-on-mail, idempotent sends and delivery guarantees, with measured results."><meta name="robots" content="index, follow"><meta property="og:title" content="A Post Office for AI Agents: Wake-on-Mail and Safe Retries"><meta property="og:type" content="article"><meta property="og:image" content="https://pandabb3356.github.io/images/logos/logo-main.png"><meta property="og:url" content="https://pandabb3356.github.io/blog/agent-post-office-wake-on-mail/"><meta property="og:description" content="Delivering messages between AI agents that sleep, hand over and retry: wake-on-mail, idempotent sends and delivery guarantees, with measured results."><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="A Post Office for AI Agents: Wake-on-Mail and Safe Retries"><meta name="twitter:image" content="https://pandabb3356.github.io/images/logos/logo-main.png"><meta name="twitter:description" content="Delivering messages between AI agents that sleep, hand over and retry: wake-on-mail, idempotent sends and delivery guarantees, with measured results."><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="author" content="Ken Huang"><meta name="keywords" content="ai-agents, system-design, golang, messaging, idempotency, distributed-systems"><meta property="article:published_time" content="2026-11-30T00:00:00.000Z"><meta property="article:author" content="Ken Huang"><meta property="article:section" content="Architecture"><meta property="article:tag" content="ai-agents"><meta property="article:tag" content="system-design"><meta property="article:tag" content="golang"><meta property="article:tag" content="messaging"><meta property="article:tag" content="idempotency"><meta property="article:tag" content="distributed-systems"><link rel="alternate" type="application/xml" title="Sitemap" href="/sitemap-index.xml"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"A Post Office for AI Agents: Wake-on-Mail and Safe Retries","description":"Delivering messages between AI agents that sleep, hand over and retry: wake-on-mail, idempotent sends and delivery guarantees, with measured results.","datePublished":"2026-11-30T00:00:00.000Z","dateModified":"2026-11-30T00:00:00.000Z","author":{"@type":"Person","name":"Ken Huang","url":"https://pandabb3356.github.io"},"publisher":{"@type":"Person","name":"Ken Huang","url":"https://pandabb3356.github.io"},"image":"https://pandabb3356.github.io/images/logos/logo-main.png","keywords":"ai-agents, system-design, golang, messaging, idempotency, distributed-systems","articleSection":"Architecture","mainEntityOfPage":{"@type":"WebPage","@id":"https://pandabb3356.github.io/blog/agent-post-office-wake-on-mail/"},"inLanguage":"en"}</script><link rel="icon" type="image/svg+xml" href="/favicon.svg"><meta name="generator" content="Astro v7.4.12"><script async src="https://www.googletagmanager.com/gtag/js?id=G-M3C36GR88F"></script><script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            gtag('js', new Date());
+            gtag('config', 'G-M3C36GR88F');
+        </script><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Anton&family=Bebas+Neue&family=Inter:wght@400;600;700&family=JetBrains+Mono&display=swap" rel="stylesheet"><noscript><style>.reveal { opacity: 1 !important; }</style></noscript><link rel="stylesheet" href="/_astro/BaseLayout.CR7lFS6V.css"></head><body><header class="site-header"><div class="container header-inner"><a href="/" class="logo">KH</a><nav class="nav-links"><a href="/#intro">Intro</a><a href="/#about">About</a><a href="/#works">Works</a><a href="/blog">Blog</a></nav></div></header><main><div class="article-hero reveal"><div class="hero-bg-slash"></div><div class="container hero-content"><div class="article-meta">2026.11.30 <span class="meta-divider">//</span> <span class="meta-category">Architecture</span></div><h1 class="article-title">A Post Office for AI Agents: Wake-on-Mail and Safe Retries</h1><div class="article-tags"><a href="/tags/ai-agents" class="article-tag">#ai-agents</a><a href="/tags/system-design" class="article-tag">#system-design</a><a href="/tags/golang" class="article-tag">#golang</a><a href="/tags/messaging" class="article-tag">#messaging</a><a href="/tags/idempotency" class="article-tag">#idempotency</a><a href="/tags/distributed-systems" class="article-tag">#distributed-systems</a></div></div></div><div class="container reveal"><article class="prose" style="max-width: 800px; margin: 0 auto; background: var(--bg-color); padding: 2rem 0 5rem 0;"><p>I run a small network of AI agents: a lead agent splits work into cards (tasks on a board), spawns Claude and Codex workers, and they report back. The hardest part was not the prompts. It was the <strong>mail</strong>.</p>
+<p>Agents are strange mail recipients:</p>
+<ul>
+<li>They <strong>sleep</strong>. An idle window is put to sleep, and must be woken when work arrives.</li>
+<li>They <strong>hand over</strong>. When a context window fills up, a fresh agent takes over the same job. Mail sent to the old one must not vanish.</li>
+<li>They <strong>retry</strong>. A tool call times out, the agent sends again, and now the worker has the same task twice.</li>
+</ul>
+<p>This post walks through the design that handles those three cases, with a minimal Go version you can run, and simulations that show what each choice costs.</p>
+<hr>
+<h2 id="the-shape-of-the-system">The shape of the system</h2>
+<div class="lab" data-lab="flow">
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 800 300" role="img" aria-labelledby="f1t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f1t">Mail flow: Send runs dedupe, resolve and insert in one transaction, then wakes the recipient, which takes its mail in a second transaction. A watchdog re-wakes overdue mail.</title>
+<defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#a1a1aa"/></marker><marker id="a1y" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#fde047"/></marker></defs>
+<rect x="20" y="125" width="100" height="50" rx="8" fill="#16161a" stroke="#3f3f46"/>
+<text x="70" y="155" text-anchor="middle" fill="#e4e4e7" font-size="14">Sender</text>
+<rect x="155" y="95" width="190" height="110" rx="8" fill="#16161a" stroke="#e60012"/>
+<text x="250" y="118" text-anchor="middle" fill="#e4e4e7" font-size="14" font-weight="600">Send() · 1 transaction</text>
+<text x="172" y="145" fill="#a1a1aa" font-size="12.5">1 · seen this client_id?</text>
+<text x="172" y="167" fill="#a1a1aa" font-size="12.5">2 · follow handed_to</text>
+<text x="172" y="189" fill="#a1a1aa" font-size="12.5">3 · insert row</text>
+<rect x="380" y="120" width="130" height="60" rx="8" fill="#16161a" stroke="#3f3f46"/>
+<text x="445" y="146" text-anchor="middle" fill="#e4e4e7" font-size="14">mail table</text>
+<text x="445" y="166" text-anchor="middle" fill="#a1a1aa" font-size="12">transactional</text>
+<rect x="545" y="120" width="90" height="60" rx="8" fill="#16161a" stroke="#e60012"/>
+<text x="590" y="146" text-anchor="middle" fill="#e4e4e7" font-size="14" font-weight="600">Take()</text>
+<text x="590" y="166" text-anchor="middle" fill="#a1a1aa" font-size="12">1 transaction</text>
+<rect class="glow" x="670" y="120" width="110" height="60" rx="8" fill="#16161a" stroke="#fde047"/>
+<text x="725" y="146" text-anchor="middle" fill="#e4e4e7" font-size="14">Recipient</text>
+<text x="725" y="166" text-anchor="middle" fill="#a1a1aa" font-size="12">agent window</text>
+<line x1="120" y1="150" x2="153" y2="150" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a1)"/>
+<line x1="345" y1="150" x2="378" y2="150" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a1)"/>
+<line x1="510" y1="150" x2="543" y2="150" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a1)"/>
+<line x1="635" y1="150" x2="668" y2="150" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a1)"/>
+<path d="M250,95 V45 H725 V118" fill="none" stroke="#fde047" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#a1y)"/>
+<text x="487" y="37" text-anchor="middle" fill="#fde047" font-size="13">wake (only after commit)</text>
+<rect x="380" y="232" width="130" height="44" rx="8" fill="#16161a" stroke="#3f3f46"/>
+<text x="445" y="259" text-anchor="middle" fill="#e4e4e7" font-size="13">watchdog · 60 s</text>
+<line x1="445" y1="180" x2="445" y2="230" stroke="#3f3f46" stroke-width="1.5"/>
+<path d="M510,254 H725 V182" fill="none" stroke="#fde047" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#a1y)"/>
+<text x="620" y="247" text-anchor="middle" fill="#a1a1aa" font-size="12">re-wake overdue mail</text>
+<g class="motion-only"><circle r="5" fill="#e4e4e7"><animateMotion dur="4s" repeatCount="indefinite" path="M122,150 H668"/></circle><circle r="5" fill="#fde047"><animateMotion dur="4s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.35;0.65;1" calcMode="linear" path="M250,95 V45 H725 V118"/></circle><circle r="4" fill="#fde047"><animateMotion dur="6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.7;0.9;1" calcMode="linear" path="M510,254 H725 V182"/></circle></g>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">Two transactions and two ways to wake.</figcaption>
+</figure>
+</div>
+<script src="/js/flow-lab.js" defer></script>
+<script src="/js/scene-kit.js" defer></script>
+<p>The rules that make it work:</p>
+<table>
+<thead>
+<tr>
+<th>Rule</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The database is the mailbox; a wake is only a hint</td>
+<td>A lost wake costs a delay, never a mail</td>
+</tr>
+<tr>
+<td>Wake <strong>after</strong> commit</td>
+<td>A woken reader must already see the row</td>
+</tr>
+<tr>
+<td>An address follows <code>handed_to</code></td>
+<td>Mail to an agent that handed over reaches its successor</td>
+</tr>
+<tr>
+<td><code>(sender, client_id)</code> is remembered for 24 h</td>
+<td>A retried send returns the first mail instead of a copy</td>
+</tr>
+<tr>
+<td>Reading and marking read is one transaction</td>
+<td>A mail is handed out once</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="1-addresses-that-survive-a-hand-over">1. Addresses that survive a hand-over</h2>
+<p>An agent is not a person with a fixed inbox. Its lifecycle looks like this:</p>
+<div class="lab" data-scene="graph">
+<script type="application/json">{"alt": "Agent states: running and sleeping switch back and forth; an agent hands over to a successor and its mail follows handed_to.", "width": 760, "height": 270, "duration": 8.6, "nodes": [{"id": "running", "x": 130, "y": 165, "w": 120, "h": 46, "label": "RUNNING", "sub": "working"}, {"id": "sleeping", "x": 370, "y": 165, "w": 120, "h": 46, "label": "SLEEPING", "sub": "z z"}, {"id": "ended", "x": 610, "y": 118, "w": 130, "h": 46, "label": "WORKER-1", "sub": "running", "cls": "is-red"}, {"id": "successor", "x": 610, "y": 226, "w": 130, "h": 46, "label": "WORKER-2", "sub": "successor", "cls": "is-ghost"}], "edges": [{"id": "e_idle", "d": "M196,150 C240,112 290,112 310,150", "label": "idle", "lx": 252, "ly": 108}, {"id": "e_wake", "d": "M310,182 C290,222 240,222 196,182", "label": "new mail wakes it", "lx": 252, "ly": 236}, {"id": "e_hand", "d": "M150,140 C220,72 500,72 540,104", "label": "context full: hand over", "lx": 350, "ly": 76}, {"id": "e_to", "d": "M610,141 V203", "dashed": true, "label": "handed_to", "lx": 668, "ly": 176}], "beats": [{"t": 0, "key": "RUN", "say": "An agent works on a task.", "on": ["running"]}, {"t": 1.6, "key": "IDLE", "say": "Nothing left to do, so it sleeps. That is normal.", "on": ["e_idle", "sleeping"]}, {"t": 3.2, "key": "WAKE", "say": "New mail arrives and wakes it up.", "on": ["e_wake", "running"], "token": {"edge": "e_wake"}}, {"t": 4.8, "key": "HAND OVER", "say": "Its context is full. A fresh agent takes over the job.", "on": ["e_hand", "ended", "successor"], "token": {"edge": "e_hand", "color": "white"}, "state": {"ended": "ended"}}, {"t": 6.6, "key": "FOLLOW", "say": "Mail sent to worker-1 follows handed_to. Nothing is stranded.", "on": ["e_to", "successor"], "token": {"edge": "e_to", "color": "red", "dur": 0.7}}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 660 230" role="img" aria-labelledby="f2t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f2t">Agent states: running and sleeping switch back and forth; a running agent can end by handing over to a successor, and mail to the ended address follows handed_to.</title>
+<defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#a1a1aa"/></marker></defs>
+<rect x="30" y="90" width="130" height="50" rx="25" fill="#16161a" stroke="#fde047"/>
+<text x="95" y="120" text-anchor="middle" fill="#e4e4e7" font-size="14">running</text>
+<rect x="260" y="90" width="130" height="50" rx="25" fill="#16161a" stroke="#3f3f46"/>
+<text x="325" y="120" text-anchor="middle" fill="#e4e4e7" font-size="14">sleeping</text>
+<rect x="490" y="25" width="150" height="50" rx="25" fill="#16161a" stroke="#e60012"/>
+<text x="565" y="55" text-anchor="middle" fill="#e4e4e7" font-size="14">ended</text>
+<rect x="490" y="155" width="150" height="50" rx="25" fill="#16161a" stroke="#fde047"/>
+<text x="565" y="185" text-anchor="middle" fill="#e4e4e7" font-size="14">successor · running</text>
+<path d="M140,90 C190,55 240,55 290,88" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="215" y="55" text-anchor="middle" fill="#a1a1aa" font-size="12">idle</text>
+<path d="M290,142 C240,178 190,178 142,142" fill="none" stroke="#fde047" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="215" y="190" text-anchor="middle" fill="#fde047" font-size="12">new mail wakes it</text>
+<path d="M150,95 C260,30 380,30 488,48" fill="none" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="330" y="22" text-anchor="middle" fill="#a1a1aa" font-size="12">context full → hand over</text>
+<line x1="565" y1="75" x2="565" y2="153" stroke="#e60012" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#a2)"/>
+<text x="575" y="118" fill="#e60012" font-size="12">handed_to</text>
+<g class="motion-only"><circle r="6" fill="#fde047"><animateMotion dur="6s" repeatCount="indefinite" path="M140,90 C190,55 240,55 290,88 L290,142 C240,178 190,178 142,142 Z"/></circle><circle r="5" fill="#e60012"><animateMotion dur="3s" repeatCount="indefinite" path="M565,60 V150"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="3s" repeatCount="indefinite"/></circle></g>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">Sleeping is normal. Ending is normal. Losing mail because of either is not.</figcaption>
+</figure>
+</div>
+<p>So an address is resolved at send time by walking the hand-over chain. An ended agent with no successor is a hard error, not a silent drop:</p>
+<pre class="astro-code github-dark" style="background-color:#24292e;color:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="go"><code><span class="line"><span style="color:#F97583">func</span><span style="color:#E1E4E8"> (</span><span style="color:#FFAB70">m </span><span style="color:#F97583">*</span><span style="color:#B392F0">Mailroom</span><span style="color:#E1E4E8">) </span><span style="color:#B392F0">resolve</span><span style="color:#E1E4E8">(</span><span style="color:#FFAB70">ctx</span><span style="color:#B392F0"> context</span><span style="color:#E1E4E8">.</span><span style="color:#B392F0">Context</span><span style="color:#E1E4E8">, </span><span style="color:#FFAB70">tx</span><span style="color:#F97583"> *</span><span style="color:#B392F0">sql</span><span style="color:#E1E4E8">.</span><span style="color:#B392F0">Tx</span><span style="color:#E1E4E8">, </span><span style="color:#FFAB70">id</span><span style="color:#F97583"> string</span><span style="color:#E1E4E8">) (</span><span style="color:#F97583">string</span><span style="color:#E1E4E8">, </span><span style="color:#F97583">error</span><span style="color:#E1E4E8">) {</span></span>
+<span class="line"><span style="color:#F97583">    for</span><span style="color:#E1E4E8"> hop </span><span style="color:#F97583">:=</span><span style="color:#79B8FF"> 0</span><span style="color:#E1E4E8">; hop </span><span style="color:#F97583">&lt;</span><span style="color:#E1E4E8"> m.maxHops; hop</span><span style="color:#F97583">++</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#F97583">        var</span><span style="color:#E1E4E8"> state </span><span style="color:#F97583">string</span></span>
+<span class="line"><span style="color:#F97583">        var</span><span style="color:#E1E4E8"> next </span><span style="color:#B392F0">sql</span><span style="color:#E1E4E8">.</span><span style="color:#B392F0">NullString</span></span>
+<span class="line"><span style="color:#E1E4E8">        err </span><span style="color:#F97583">:=</span><span style="color:#E1E4E8"> tx.</span><span style="color:#B392F0">QueryRowContext</span><span style="color:#E1E4E8">(ctx,</span></span>
+<span class="line"><span style="color:#9ECBFF">            `SELECT state, handed_to FROM agents WHERE id = ?`</span><span style="color:#E1E4E8">, id).</span><span style="color:#B392F0">Scan</span><span style="color:#E1E4E8">(</span><span style="color:#F97583">&amp;</span><span style="color:#E1E4E8">state, </span><span style="color:#F97583">&amp;</span><span style="color:#E1E4E8">next)</span></span>
+<span class="line"><span style="color:#F97583">        if</span><span style="color:#E1E4E8"> errors.</span><span style="color:#B392F0">Is</span><span style="color:#E1E4E8">(err, sql.ErrNoRows) {</span></span>
+<span class="line"><span style="color:#F97583">            return</span><span style="color:#9ECBFF"> ""</span><span style="color:#E1E4E8">, fmt.</span><span style="color:#B392F0">Errorf</span><span style="color:#E1E4E8">(</span><span style="color:#9ECBFF">"</span><span style="color:#79B8FF">%s</span><span style="color:#9ECBFF">: not found"</span><span style="color:#E1E4E8">, id)</span></span>
+<span class="line"><span style="color:#E1E4E8">        }</span></span>
+<span class="line"><span style="color:#F97583">        if</span><span style="color:#E1E4E8"> err </span><span style="color:#F97583">!=</span><span style="color:#79B8FF"> nil</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#F97583">            return</span><span style="color:#9ECBFF"> ""</span><span style="color:#E1E4E8">, err</span></span>
+<span class="line"><span style="color:#E1E4E8">        }</span></span>
+<span class="line"><span style="color:#F97583">        if</span><span style="color:#E1E4E8"> state </span><span style="color:#F97583">!=</span><span style="color:#9ECBFF"> "ended"</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#F97583">            return</span><span style="color:#E1E4E8"> id, </span><span style="color:#79B8FF">nil</span></span>
+<span class="line"><span style="color:#E1E4E8">        }</span></span>
+<span class="line"><span style="color:#F97583">        if</span><span style="color:#F97583"> !</span><span style="color:#E1E4E8">next.Valid {</span></span>
+<span class="line"><span style="color:#F97583">            return</span><span style="color:#9ECBFF"> ""</span><span style="color:#E1E4E8">, ErrGone </span><span style="color:#6A737D">// refuse, so the sender knows</span></span>
+<span class="line"><span style="color:#E1E4E8">        }</span></span>
+<span class="line"><span style="color:#E1E4E8">        id </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> next.String</span></span>
+<span class="line"><span style="color:#E1E4E8">    }</span></span>
+<span class="line"><span style="color:#F97583">    return</span><span style="color:#9ECBFF"> ""</span><span style="color:#E1E4E8">, fmt.</span><span style="color:#B392F0">Errorf</span><span style="color:#E1E4E8">(</span><span style="color:#9ECBFF">"hand-over chain longer than </span><span style="color:#79B8FF">%d</span><span style="color:#9ECBFF">"</span><span style="color:#E1E4E8">, m.maxHops)</span></span>
+<span class="line"><span style="color:#E1E4E8">}</span></span></code></pre>
+<p>Resolving at send time is not enough on its own: mail already waiting for the old agent would be stranded. The hand-over moves it in the same transaction that ends the old agent:</p>
+<pre class="astro-code github-dark" style="background-color:#24292e;color:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="sql"><code><span class="line"><span style="color:#F97583">UPDATE</span><span style="color:#E1E4E8"> agents </span><span style="color:#F97583">SET</span><span style="color:#F97583"> state</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'ended'</span><span style="color:#E1E4E8">, handed_to </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> ? </span><span style="color:#F97583">WHERE</span><span style="color:#E1E4E8"> id </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> ?;</span></span>
+<span class="line"><span style="color:#F97583">UPDATE</span><span style="color:#E1E4E8"> mail   </span><span style="color:#F97583">SET</span><span style="color:#E1E4E8"> recipient </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> ?           </span><span style="color:#F97583">WHERE</span><span style="color:#E1E4E8"> recipient </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> ? </span><span style="color:#F97583">AND</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'new'</span><span style="color:#E1E4E8">;</span></span></code></pre>
+<p>My system adds one more layer: a <strong>desk</strong>, a long-lived role such as “the lead of project X”. Sessions come and go at a desk. Mail addressed to a desk with nobody at it is <strong>held</strong>, and handed to the next session that sits down, together with a one-line memo from the last one. Think of a reception desk: the person on duty changes, the inbox on the desk stays.</p>
+<hr>
+<h2 id="2-retries-without-duplicates">2. Retries without duplicates</h2>
+<p>Agents retry a lot. A tool call times out; the model cannot tell whether the send went through, so it sends again. If the first one did land, the worker now has the same task twice, and two agents may start the same work.</p>
+<div class="lab" data-scene="sequence">
+<script type="application/json">{"alt": "Sequence: a send, a wake, the response is lost, the retry with the same client_id returns the first mail id.", "width": 760, "height": 330, "duration": 9.6, "actors": ["LEAD", "MAILROOM", "WORKER"], "beats": [{"t": 0, "key": "SEND", "say": "The lead sends with a name for this send: client_id req-7.", "from": 0, "to": 1, "label": "Send(client_id=req-7)"}, {"t": 1.5, "key": "WAKE", "say": "The mail is stored and the worker is woken.", "from": 1, "to": 2, "label": "wake", "kind": "wake"}, {"t": 3.0, "key": "LOST", "say": "The reply to the lead gets lost. The lead cannot tell if it worked.", "from": 1, "to": 0, "label": "id=42 (lost)", "kind": "lost"}, {"t": 4.5, "key": "RETRY", "say": "So it retries, with the same client_id.", "from": 0, "to": 1, "label": "retry: Send(client_id=req-7)"}, {"t": 6.0, "key": "SEEN", "say": "req-7 was seen in the last 24 h: no insert, no wake.", "from": 1, "label": "req-7 seen → return id 42", "kind": "note"}, {"t": 7.5, "key": "REPLY", "say": "The lead gets the first id back. The worker has one copy.", "from": 1, "to": 0, "label": "id=42, duplicate=true", "kind": "reply"}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 660 320" role="img" aria-labelledby="f3t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f3t">Sequence: the lead sends with client_id req-7, the response is lost, the lead retries with the same client_id, and the mailroom returns the first mail id without inserting or waking again.</title>
+<defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#a1a1aa"/></marker><marker id="a3y" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#fde047"/></marker></defs>
+<rect x="50" y="15" width="100" height="34" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="100" y="37" text-anchor="middle" fill="#e4e4e7" font-size="13">Lead</text>
+<rect x="270" y="15" width="120" height="34" rx="6" fill="#16161a" stroke="#e60012"/><text x="330" y="37" text-anchor="middle" fill="#e4e4e7" font-size="13">Mailroom</text>
+<rect x="500" y="15" width="100" height="34" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="550" y="37" text-anchor="middle" fill="#e4e4e7" font-size="13">Worker</text>
+<line x1="100" y1="49" x2="100" y2="305" stroke="#3f3f46" stroke-dasharray="3 4"/>
+<line x1="330" y1="49" x2="330" y2="305" stroke="#3f3f46" stroke-dasharray="3 4"/>
+<line x1="550" y1="49" x2="550" y2="305" stroke="#3f3f46" stroke-dasharray="3 4"/>
+<g class="seq-1"><line x1="100" y1="80" x2="326" y2="80" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a3)"/>
+<text x="215" y="72" text-anchor="middle" fill="#e4e4e7" font-size="12">Send(client_id=req-7)</text></g>
+<g class="seq-2"><line x1="330" y1="108" x2="546" y2="108" stroke="#fde047" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#a3y)"/>
+<text x="440" y="100" text-anchor="middle" fill="#fde047" font-size="12">wake</text></g>
+<g class="seq-3"><line x1="330" y1="138" x2="175" y2="138" stroke="#e60012" stroke-width="1.5"/>
+<text x="160" y="143" text-anchor="middle" fill="#e60012" font-size="18" font-weight="700">✕</text>
+<text x="255" y="130" text-anchor="middle" fill="#e60012" font-size="12">id=42 (response lost)</text></g>
+<g class="seq-4"><line x1="100" y1="185" x2="326" y2="185" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a3)"/>
+<text x="215" y="177" text-anchor="middle" fill="#e4e4e7" font-size="12">retry: Send(client_id=req-7)</text></g>
+<g class="seq-5"><rect x="345" y="200" width="285" height="48" rx="6" fill="#1f1f24" stroke="#fde047"/>
+<text x="357" y="220" fill="#e4e4e7" font-size="12">req-7 seen within 24 h →</text>
+<text x="357" y="238" fill="#e4e4e7" font-size="12">return id=42, no insert, no wake</text></g>
+<g class="seq-6"><line x1="330" y1="275" x2="104" y2="275" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a3)"/>
+<text x="215" y="267" text-anchor="middle" fill="#e4e4e7" font-size="12">id=42, duplicate=true</text></g>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">The sender names the send. The mailroom remembers the name.</figcaption>
+</figure>
+</div>
+<p>The check and the insert live in the same transaction, and this version runs one transaction at a time, so two concurrent retries cannot both pass the check:</p>
+<pre class="astro-code github-dark" style="background-color:#24292e;color:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="go"><code><span class="line"><span style="color:#F97583">if</span><span style="color:#E1E4E8"> clientID </span><span style="color:#F97583">!=</span><span style="color:#9ECBFF"> ""</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#E1E4E8">    err </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> tx.</span><span style="color:#B392F0">QueryRowContext</span><span style="color:#E1E4E8">(ctx,</span></span>
+<span class="line"><span style="color:#9ECBFF">        `SELECT id FROM mail WHERE sender = ? AND client_id = ? AND created_at &gt; ?`</span><span style="color:#E1E4E8">,</span></span>
+<span class="line"><span style="color:#E1E4E8">        from, clientID, now.</span><span style="color:#B392F0">Add</span><span style="color:#E1E4E8">(</span><span style="color:#F97583">-</span><span style="color:#E1E4E8">m.dedupeFor).</span><span style="color:#B392F0">UnixMilli</span><span style="color:#E1E4E8">()).</span><span style="color:#B392F0">Scan</span><span style="color:#E1E4E8">(</span><span style="color:#F97583">&amp;</span><span style="color:#E1E4E8">id)</span></span>
+<span class="line"><span style="color:#F97583">    if</span><span style="color:#E1E4E8"> err </span><span style="color:#F97583">==</span><span style="color:#79B8FF"> nil</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#F97583">        return</span><span style="color:#E1E4E8"> id, </span><span style="color:#79B8FF">true</span><span style="color:#E1E4E8">, </span><span style="color:#79B8FF">nil</span><span style="color:#6A737D"> // the first send already landed</span></span>
+<span class="line"><span style="color:#E1E4E8">    }</span></span>
+<span class="line"><span style="color:#F97583">    if</span><span style="color:#F97583"> !</span><span style="color:#E1E4E8">errors.</span><span style="color:#B392F0">Is</span><span style="color:#E1E4E8">(err, sql.ErrNoRows) {</span></span>
+<span class="line"><span style="color:#F97583">        return</span><span style="color:#79B8FF"> 0</span><span style="color:#E1E4E8">, </span><span style="color:#79B8FF">false</span><span style="color:#E1E4E8">, err</span></span>
+<span class="line"><span style="color:#E1E4E8">    }</span></span>
+<span class="line"><span style="color:#E1E4E8">}</span></span></code></pre>
+<p>Two details matter more than they look:</p>
+<ul>
+<li>The key is <strong>(sender, client_id)</strong>, not client_id alone. Two agents picking the same string must not swallow each other’s mail.</li>
+<li>The window is <strong>finite</strong> (24 h). Keys are cheap, but an unbounded table is not, and nobody retries a send a day later.</li>
+</ul>
+<h3 id="what-it-saves">What it saves</h3>
+<p>I simulated 1,000 sends where each response is lost with some probability and the client retries until it hears back (at most 10 attempts):</p>
+<div class="lab" data-scene="bars">
+<script type="application/json">{"alt": "Bar chart: mails stored for 1,000 sends. Without a client ID: 1000, 1099, 1253, 1460, 1700 at 0 to 40 percent response loss. With a client ID: 1000 every time.", "width": 760, "height": 280, "max": 1800, "ticks": [0, 500, 1000, 1500], "yLabel": "mails stored", "xLabel": "responses lost", "series": [{"name": "no client ID", "color": "red"}, {"name": "with client ID", "color": "yellow"}], "groups": [{"label": "0%", "values": [1000, 1000]}, {"label": "10%", "values": [1099, 1000]}, {"label": "20%", "values": [1253, 1000]}, {"label": "30%", "values": [1460, 1000]}, {"label": "40%", "values": [1700, 1000]}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 660 330" role="img" aria-labelledby="f4t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f4t">Bar chart: mails stored for 1,000 logical sends. Without a client ID: 1000, 1099, 1253, 1460, 1700 at 0 to 40 percent response loss. With a client ID: 1000 in every case.</title>
+<line x1="60" y1="260" x2="630" y2="260" stroke="#3f3f46"/>
+<line x1="60" y1="196.1" x2="630" y2="196.1" stroke="#27272a" stroke-dasharray="3 4"/>
+<line x1="60" y1="132.2" x2="630" y2="132.2" stroke="#27272a" stroke-dasharray="3 4"/>
+<line x1="60" y1="68.3" x2="630" y2="68.3" stroke="#27272a" stroke-dasharray="3 4"/>
+<text x="52" y="264" text-anchor="end" fill="#a1a1aa" font-size="11">0</text>
+<text x="52" y="200" text-anchor="end" fill="#a1a1aa" font-size="11">500</text>
+<text x="52" y="136" text-anchor="end" fill="#a1a1aa" font-size="11">1000</text>
+<text x="52" y="72" text-anchor="end" fill="#a1a1aa" font-size="11">1500</text>
+<rect class="bar-v" x="78" y="132.2" width="36" height="127.8" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="118" y="132.2" width="36" height="127.8" rx="3" fill="#fde047"/>
+<text x="96" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<text x="136" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<rect class="bar-v" x="190" y="119.6" width="36" height="140.4" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="230" y="132.2" width="36" height="127.8" rx="3" fill="#fde047"/>
+<text x="208" y="113" text-anchor="middle" fill="#e4e4e7" font-size="11">1099</text>
+<text x="248" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<rect class="bar-v" x="302" y="99.9" width="36" height="160.1" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="342" y="132.2" width="36" height="127.8" rx="3" fill="#fde047"/>
+<text x="320" y="93" text-anchor="middle" fill="#e4e4e7" font-size="11">1253</text>
+<text x="360" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<rect class="bar-v" x="414" y="73.4" width="36" height="186.6" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="454" y="132.2" width="36" height="127.8" rx="3" fill="#fde047"/>
+<text x="432" y="67" text-anchor="middle" fill="#e4e4e7" font-size="11">1460</text>
+<text x="472" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<rect class="bar-v" x="526" y="42.8" width="36" height="217.2" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="566" y="132.2" width="36" height="127.8" rx="3" fill="#fde047"/>
+<text x="544" y="36" text-anchor="middle" fill="#e4e4e7" font-size="11">1700</text>
+<text x="584" y="126" text-anchor="middle" fill="#e4e4e7" font-size="11">1000</text>
+<text x="116" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">0%</text>
+<text x="228" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">10%</text>
+<text x="340" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">20%</text>
+<text x="452" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">30%</text>
+<text x="564" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">40%</text>
+<text x="345" y="302" text-anchor="middle" fill="#a1a1aa" font-size="12">responses lost</text>
+<rect x="190" y="314" width="12" height="12" rx="2" fill="#e60012"/><text x="208" y="324" fill="#e4e4e7" font-size="12">no client ID</text>
+<rect x="330" y="314" width="12" height="12" rx="2" fill="#fde047"/><text x="348" y="324" fill="#e4e4e7" font-size="12">with client ID</text>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">Mails stored for 1,000 logical sends (simulation, fixed seed). At 40% loss, 1,000 tasks turn into 1,700 mails.</figcaption>
+</figure>
+</div>
+<p>Without a key, duplicates grow faster than the loss rate, because a retry can be lost too. With a key the count stays at exactly 1,000.</p>
+<p>Try it yourself. Turn the loss up, then flip <code>client_id</code> on and watch the red tiles stop:</p>
+<div class="lab" data-lab="retry"><p>This interactive figure needs JavaScript. The chart above shows the same result.</p></div>
+<script src="/js/retry-lab.js" defer></script>
+<hr>
+<h2 id="3-waking-a-sleeping-agent">3. Waking a sleeping agent</h2>
+<p>A sleeping agent costs nothing. Polling it awake every few seconds to check an empty inbox costs tokens, and makes every message wait for the next tick. So the mailroom <strong>pushes a wake</strong> after commit, and the agent reads the database:</p>
+<pre class="astro-code github-dark" style="background-color:#24292e;color:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="go"><code><span class="line"><span style="color:#F97583">if</span><span style="color:#E1E4E8"> err </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> tx.</span><span style="color:#B392F0">Commit</span><span style="color:#E1E4E8">(); err </span><span style="color:#F97583">!=</span><span style="color:#79B8FF"> nil</span><span style="color:#E1E4E8"> {</span></span>
+<span class="line"><span style="color:#F97583">    return</span><span style="color:#79B8FF"> 0</span><span style="color:#E1E4E8">, </span><span style="color:#79B8FF">false</span><span style="color:#E1E4E8">, err</span></span>
+<span class="line"><span style="color:#E1E4E8">}</span></span>
+<span class="line"><span style="color:#E1E4E8">m.waker.</span><span style="color:#B392F0">Wake</span><span style="color:#E1E4E8">(rcpt) </span><span style="color:#6A737D">// after commit: a woken reader must see the row</span></span></code></pre>
+<p>The wake is deliberately weak. It carries no mail and may be dropped (in the simulation the channel holds one pending wake and drops the rest). That is safe because the <strong>database is the source of truth</strong>: one wake makes the agent drain everything that is waiting.</p>
+<p>A dropped wake must not mean a mail that waits forever, so a watchdog scans for unread mail older than a threshold and wakes its recipient again. In my system it runs every 60 seconds and acts on mail unread for 2 minutes.</p>
+<h3 id="how-long-does-mail-wait">How long does mail wait?</h3>
+<p>200 mails sent at random intervals, delivered by wake versus by polling (measured on a laptop):</p>
+<div class="lab" data-scene="bars">
+<script type="application/json">{"alt": "Delivery latency. Wake: median 1.0 ms, p95 1.9 ms. Poll every 250 ms: median 135, p95 239. Poll every 1 s: median 489, p95 957.", "width": 760, "height": 280, "max": 1000, "ticks": [0, 250, 500, 750, 1000], "yLabel": "milliseconds", "xLabel": "how the agent learns about mail", "series": [{"name": "median", "color": "yellow"}, {"name": "p95", "color": "red"}], "groups": [{"label": "wake", "values": [1.0, 1.9]}, {"label": "poll 250 ms", "values": [135, 239]}, {"label": "poll 1 s", "values": [489, 957]}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 660 270" role="img" aria-labelledby="f5t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f5t">Horizontal bar chart of delivery latency. Wake: median 1.0 ms, p95 1.9 ms. Poll every 250 ms: median 135 ms, p95 239 ms. Poll every 1 s: median 489 ms, p95 957 ms.</title>
+<line x1="150" y1="20" x2="150" y2="225" stroke="#3f3f46"/>
+<line x1="390" y1="20" x2="390" y2="225" stroke="#27272a" stroke-dasharray="3 4"/>
+<line x1="630" y1="20" x2="630" y2="225" stroke="#27272a" stroke-dasharray="3 4"/>
+<text x="150" y="242" text-anchor="middle" fill="#a1a1aa" font-size="11">0 ms</text>
+<text x="390" y="242" text-anchor="middle" fill="#a1a1aa" font-size="11">500 ms</text>
+<text x="630" y="242" text-anchor="middle" fill="#a1a1aa" font-size="11">1000 ms</text>
+<text x="140" y="55" text-anchor="end" fill="#e4e4e7" font-size="13">wake</text>
+<rect class="bar-h" x="150" y="34" width="3" height="16" fill="#fde047"/>
+<rect class="bar-h" x="150" y="54" width="3" height="16" fill="#e60012"/>
+<text x="162" y="47" fill="#e4e4e7" font-size="11">p50 1.0 ms</text>
+<text x="162" y="67" fill="#e4e4e7" font-size="11">p95 1.9 ms</text>
+<text x="140" y="125" text-anchor="end" fill="#e4e4e7" font-size="13">poll 250 ms</text>
+<rect class="bar-h" x="150" y="104" width="65" height="16" rx="2" fill="#fde047"/>
+<rect class="bar-h" x="150" y="124" width="115" height="16" rx="2" fill="#e60012"/>
+<text x="222" y="117" fill="#e4e4e7" font-size="11">135 ms</text>
+<text x="272" y="137" fill="#e4e4e7" font-size="11">239 ms</text>
+<text x="140" y="195" text-anchor="end" fill="#e4e4e7" font-size="13">poll 1 s</text>
+<rect class="bar-h" x="150" y="174" width="235" height="16" rx="2" fill="#fde047"/>
+<rect class="bar-h" x="150" y="194" width="459" height="16" rx="2" fill="#e60012"/>
+<text x="392" y="187" fill="#e4e4e7" font-size="11">489 ms</text>
+<text x="616" y="207" fill="#e4e4e7" font-size="11" text-anchor="end">957 ms</text>
+<rect x="250" y="254" width="12" height="12" rx="2" fill="#fde047"/><text x="268" y="264" fill="#e4e4e7" font-size="12">median</text>
+<rect x="340" y="254" width="12" height="12" rx="2" fill="#e60012"/><text x="358" y="264" fill="#e4e4e7" font-size="12">p95</text>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">With polling, the wait is set by the tick, not by the work. Wake-on-mail is about two orders of magnitude faster here.</figcaption>
+</figure>
+</div>
+<p>For a real agent the difference is bigger than the chart: an LLM agent that polls has to spend a turn to look at an empty inbox. A wake costs nothing until there is something to read.</p>
+<hr>
+<h2 id="4-at-most-once-or-at-least-once">4. At-most-once or at-least-once?</h2>
+<p>This is the choice every mail system makes, usually without saying so. The question is what happens when the reader <strong>crashes between reading and finishing</strong>.</p>
+<div class="lab" data-scene="graph">
+<script type="application/json">{"alt": "Take marks mail read before processing, so a crash loses it. Lease marks it read only on ack, so a crash brings it back and the work may run twice.", "width": 760, "height": 290, "duration": 9.2, "labels": [{"x": 24, "y": 88, "text": "AT-MOST-ONCE · TAKE", "cls": "is-yellow"}, {"x": 24, "y": 188, "text": "AT-LEAST-ONCE · LEASE + ACK", "cls": "is-yellow"}], "nodes": [{"id": "take", "x": 120, "y": 120, "w": 150, "h": 44, "label": "TAKE", "sub": "read + mark read"}, {"id": "p1", "x": 330, "y": 120, "w": 120, "h": 44, "label": "PROCESS"}, {"id": "lease", "x": 110, "y": 222, "w": 110, "h": 44, "label": "LEASE"}, {"id": "p2", "x": 300, "y": 222, "w": 120, "h": 44, "label": "PROCESS"}, {"id": "ack", "x": 480, "y": 222, "w": 90, "h": 44, "label": "ACK"}], "edges": [{"id": "t1", "d": "M198,120 H268"}, {"id": "l1", "d": "M168,222 H238"}, {"id": "l2", "d": "M362,222 H433"}, {"id": "back", "d": "M300,246 C260,284 150,284 110,246", "dashed": true, "label": "lease expires → delivered again", "lx": 205, "ly": 284}], "beats": [{"t": 0, "key": "TAKE", "say": "At-most-once: read and mark read in one step, then do the work.", "on": ["take", "t1"], "token": {"edge": "t1"}}, {"t": 1.7, "key": "CRASH", "say": "The reader crashes mid-work. The mail is already marked read.", "on": ["p1"], "cross": [330, 92], "crossDelay": 0.3, "stamp": {"at": [530, 120], "label": "MAIL LOST", "color": "red", "w": 130, "delay": 0.9}}, {"t": 3.7, "key": "LEASE", "say": "At-least-once: lease it, do the work, then ack.", "on": ["lease", "l1", "p2"], "token": {"edge": "l1"}}, {"t": 5.4, "key": "CRASH", "say": "The work finishes, but the reader crashes before the ack.", "on": ["p2", "l2"], "cross": [398, 196], "crossDelay": 0.4}, {"t": 7.0, "key": "AGAIN", "say": "The lease expires, the mail comes back, and the work runs twice.", "on": ["back", "lease"], "token": {"edge": "back", "reverse": true, "dur": 0.8}, "stamp": {"at": [620, 222], "label": "RUNS TWICE", "color": "yellow", "w": 130, "delay": 1.0}}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 700 250" role="img" aria-labelledby="f6t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f6t">Two pipelines. Take marks mail read before processing, so a crash loses it. Lease marks it read only on Ack after processing, so a crash causes a redelivery and possibly a duplicate.</title>
+<defs><marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#a1a1aa"/></marker></defs>
+<text x="20" y="40" fill="#fde047" font-size="14" font-weight="600">Take · at-most-once</text>
+<rect x="20" y="55" width="170" height="44" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="105" y="82" text-anchor="middle" fill="#e4e4e7" font-size="12.5">read + mark read (1 tx)</text>
+<rect x="230" y="55" width="120" height="44" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="290" y="82" text-anchor="middle" fill="#e4e4e7" font-size="12.5">process</text>
+<line x1="190" y1="77" x2="228" y2="77" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a6)"/>
+<text class="flash" x="210" y="122" text-anchor="middle" fill="#e60012" font-size="16" font-weight="700">⚡</text>
+<text x="390" y="72" fill="#e60012" font-size="12.5">crash here → mail is lost</text>
+<text x="390" y="90" fill="#a1a1aa" font-size="12">already marked read, never redelivered</text>
+<text x="20" y="160" fill="#fde047" font-size="14" font-weight="600">Lease + Ack · at-least-once</text>
+<rect x="20" y="175" width="120" height="44" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="80" y="202" text-anchor="middle" fill="#e4e4e7" font-size="12.5">lease</text>
+<rect x="180" y="175" width="120" height="44" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="240" y="202" text-anchor="middle" fill="#e4e4e7" font-size="12.5">process</text>
+<rect x="340" y="175" width="100" height="44" rx="6" fill="#16161a" stroke="#3f3f46"/><text x="390" y="202" text-anchor="middle" fill="#e4e4e7" font-size="12.5">ack</text>
+<line x1="140" y1="197" x2="178" y2="197" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a6)"/>
+<line x1="300" y1="197" x2="338" y2="197" stroke="#a1a1aa" stroke-width="1.5" marker-end="url(#a6)"/>
+<text class="flash" x="320" y="242" text-anchor="middle" fill="#e60012" font-size="16" font-weight="700">⚡</text>
+<text x="470" y="192" fill="#e60012" font-size="12.5">crash here → lease expires,</text>
+<text x="470" y="210" fill="#e60012" font-size="12.5">mail is delivered again</text>
+<text x="470" y="228" fill="#a1a1aa" font-size="12">work may run twice</text>
+<g class="motion-only"><circle r="6" fill="#fde047"><animateMotion dur="3s" repeatCount="indefinite" path="M105,77 H210"/><animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.7;0.8;1" dur="3s" repeatCount="indefinite"/></circle><circle r="6" fill="#fde047"><animateMotion dur="6s" repeatCount="indefinite" path="M80,197 H320 H80 H390"/></circle></g>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">The crash window moves; it never disappears.</figcaption>
+</figure>
+</div>
+<p>Both are a few lines on top of the same table. <code>Take</code> marks mail read inside the transaction that reads it; <code>Lease</code> only marks it leased, and a reclaimer returns leases that were never acked:</p>
+<pre class="astro-code github-dark" style="background-color:#24292e;color:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="sql"><code><span class="line"><span style="color:#6A737D">-- at-most-once</span></span>
+<span class="line"><span style="color:#F97583">UPDATE</span><span style="color:#E1E4E8"> mail </span><span style="color:#F97583">SET</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'read'</span><span style="color:#F97583"> WHERE</span><span style="color:#E1E4E8"> id </span><span style="color:#F97583">IN</span><span style="color:#E1E4E8"> (...) </span><span style="color:#F97583">AND</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'new'</span><span style="color:#E1E4E8">;</span></span>
+<span class="line"><span style="color:#6A737D">-- at-least-once</span></span>
+<span class="line"><span style="color:#F97583">UPDATE</span><span style="color:#E1E4E8"> mail </span><span style="color:#F97583">SET</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'leased'</span><span style="color:#E1E4E8">, leased_at </span><span style="color:#F97583">=</span><span style="color:#E1E4E8"> ? </span><span style="color:#F97583">WHERE</span><span style="color:#E1E4E8"> id </span><span style="color:#F97583">IN</span><span style="color:#E1E4E8"> (...) </span><span style="color:#F97583">AND</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'new'</span><span style="color:#E1E4E8">;</span></span>
+<span class="line"><span style="color:#6A737D">-- reclaim leases that were never acked</span></span>
+<span class="line"><span style="color:#F97583">UPDATE</span><span style="color:#E1E4E8"> mail </span><span style="color:#F97583">SET</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'new'</span><span style="color:#E1E4E8">, leased_at </span><span style="color:#F97583">=</span><span style="color:#F97583"> NULL</span><span style="color:#F97583"> WHERE</span><span style="color:#F97583"> status</span><span style="color:#F97583"> =</span><span style="color:#9ECBFF"> 'leased'</span><span style="color:#F97583"> AND</span><span style="color:#E1E4E8"> leased_at </span><span style="color:#F97583">&lt;=</span><span style="color:#E1E4E8"> ?;</span></span></code></pre>
+<p>I ran 1,000 mails through a reader that crashes with some probability, half the time before processing and half the time after processing but before acknowledging:</p>
+<div class="lab" data-scene="bars">
+<script type="application/json">{"alt": "For 1,000 mails, Take loses 11, 35 and 57 at 1, 5 and 10 percent crash rates; Lease duplicates 2, 26 and 47.", "width": 760, "height": 280, "max": 60, "ticks": [0, 20, 40, 60], "yLabel": "mails", "xLabel": "how often the reader crashes", "series": [{"name": "Take: mails lost", "color": "red"}, {"name": "Lease: work run twice", "color": "yellow"}], "groups": [{"label": "1%", "values": [11, 2]}, {"label": "5%", "values": [35, 26]}, {"label": "10%", "values": [57, 47]}]}</script>
+<figure style="margin:2rem 0;">
+<svg viewBox="0 0 660 320" role="img" aria-labelledby="f7t" style="width:100%;height:auto;display:block;font-family:Inter,sans-serif;">
+<title id="f7t">Bar chart for 1,000 mails. Take loses 11, 35 and 57 mails at 1, 5 and 10 percent crash rates and duplicates none. Lease loses none and duplicates 2, 26 and 47.</title>
+<line x1="60" y1="260" x2="630" y2="260" stroke="#3f3f46"/>
+<line x1="60" y1="183.3" x2="630" y2="183.3" stroke="#27272a" stroke-dasharray="3 4"/>
+<line x1="60" y1="106.7" x2="630" y2="106.7" stroke="#27272a" stroke-dasharray="3 4"/>
+<line x1="60" y1="30" x2="630" y2="30" stroke="#27272a" stroke-dasharray="3 4"/>
+<text x="52" y="264" text-anchor="end" fill="#a1a1aa" font-size="11">0</text>
+<text x="52" y="187" text-anchor="end" fill="#a1a1aa" font-size="11">20</text>
+<text x="52" y="111" text-anchor="end" fill="#a1a1aa" font-size="11">40</text>
+<text x="52" y="34" text-anchor="end" fill="#a1a1aa" font-size="11">60</text>
+<rect class="bar-v" x="101" y="217.8" width="48" height="42.2" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="157" y="252.3" width="48" height="7.7" rx="3" fill="#fde047"/>
+<text x="125" y="211" text-anchor="middle" fill="#e4e4e7" font-size="11">11 lost</text>
+<text x="181" y="246" text-anchor="middle" fill="#e4e4e7" font-size="11">2 dup</text>
+<rect class="bar-v" x="287" y="125.8" width="48" height="134.2" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="343" y="160.3" width="48" height="99.7" rx="3" fill="#fde047"/>
+<text x="311" y="119" text-anchor="middle" fill="#e4e4e7" font-size="11">35 lost</text>
+<text x="367" y="154" text-anchor="middle" fill="#e4e4e7" font-size="11">26 dup</text>
+<rect class="bar-v" x="473" y="41.5" width="48" height="218.5" rx="3" fill="#e60012"/>
+<rect class="bar-v" x="529" y="79.8" width="48" height="180.2" rx="3" fill="#fde047"/>
+<text x="497" y="35" text-anchor="middle" fill="#e4e4e7" font-size="11">57 lost</text>
+<text x="553" y="73" text-anchor="middle" fill="#e4e4e7" font-size="11">47 dup</text>
+<text x="153" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">1% crashes</text>
+<text x="339" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">5% crashes</text>
+<text x="525" y="280" text-anchor="middle" fill="#a1a1aa" font-size="12">10% crashes</text>
+<rect x="170" y="300" width="12" height="12" rx="2" fill="#e60012"/><text x="188" y="310" fill="#e4e4e7" font-size="12">Take: mails lost (0 duplicated)</text>
+<rect x="400" y="300" width="12" height="12" rx="2" fill="#fde047"/><text x="418" y="310" fill="#e4e4e7" font-size="12">Lease: duplicated (0 lost)</text>
+<text x="14" y="150" fill="#a1a1aa" font-size="12" transform="rotate(-90 14 150)" text-anchor="middle">mails</text>
+</svg>
+<figcaption style="color:#a1a1aa;font-size:0.9rem;text-align:center;margin-top:0.5rem;">Same crashes, opposite failure. One loses mail, the other repeats work (simulation, fixed seed).</figcaption>
+</figure>
+</div>
+<p><strong>My system picks at-most-once</strong>, and its design doc says so. The reasoning is specific to agents:</p>
+<table>
+<thead>
+<tr>
+<th>Aspect</th>
+<th>At-most-once (Take)</th>
+<th>At-least-once (Lease + Ack)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>On a crash</td>
+<td>the mail is lost</td>
+<td>the work may run twice</td>
+</tr>
+<tr>
+<td>What the agent system sees</td>
+<td>a card that went quiet; the lead asks again</td>
+<td>two agents on one card, two PRs, double token spend, and nothing flags it</td>
+</tr>
+<tr>
+<td>Who has to be careful</td>
+<td>only the lead, which already tracks every card’s state</td>
+<td>every handler, which must be idempotent</td>
+</tr>
+</tbody>
+</table>
+<p>An agent’s work is a card on a board with a state. If a mail is lost, the card stays in “dev” and the lead sees a worker that went quiet. If a task arrives twice, two agents do the same work in parallel, and nothing flags it. Silence is easier to detect than a duplicate, so the system loses rather than repeats, and pushes recovery up to the layer that already knows what should be happening.</p>
+<p>If your handlers are cheap to make idempotent, such as payments with an idempotency key on the other side, at-least-once is usually the better default. The point is to choose on purpose.</p>
+<hr>
+<h2 id="known-holes">Known holes</h2>
+<p>No design is complete. These are the ones I know about:</p>
+<ul>
+<li><strong>Read but not seen.</strong> The take commits before the text reaches the model. A crash in between loses that mail. This is the price of at-most-once, accepted on purpose.</li>
+<li><strong>Ended with no successor.</strong> Mail already waiting for an agent that ends without a hand-over is marked undeliverable and a notice goes out, but the mail itself is not moved.</li>
+<li><strong>Long hand-over chains.</strong> The walk is capped at 8 hops, so a broken chain fails loudly instead of looping, but a real chain that long is refused too.</li>
+<li><strong>One writer.</strong> This version runs every transaction one at a time through a single connection, and its correctness leans on that. On a database with concurrent writers, back it with a unique index on <code>(sender, client_id)</code> plus <code>INSERT … ON CONFLICT</code>, and pick mail with <code>UPDATE … WHERE status = 'new' RETURNING</code> or <code>SELECT … FOR UPDATE SKIP LOCKED</code>.</li>
+<li><strong>Wake storms.</strong> A burst of mail produces a burst of wakes. The waker in this version keeps at most one pending wake per agent, which is enough because one wake drains everything.</li>
+</ul>
+<hr>
+<h2 id="takeaways">Takeaways</h2>
+<ol>
+<li><strong>The database is the mailbox; the wake is only a hint.</strong> Then a lost wake costs latency, never data.</li>
+<li><strong>Let the sender name the send.</strong> A <code>(sender, client_id)</code> pair turns blind retries into safe ones.</li>
+<li><strong>Addresses should follow the job, not the process.</strong> Agents end all the time; their mail should not.</li>
+<li><strong>Choose your delivery guarantee by asking which failure you can detect.</strong> For agents, a missing reply is visible. A duplicate task is not.</li>
+</ol>
+<p>The Go version used for the charts is about 250 lines plus tests, on plain <code>database/sql</code>. Every chart above comes from running it.</p>
+</article><div style="max-width: 800px; margin: 0 auto 5rem auto; border-top: 2px solid #333; padding-top: 2rem; text-align: center;"><a href="/blog" style="font-family: var(--font-heading); font-size: 2rem; color: var(--p5-white); text-transform: uppercase;">← Back to Log</a></div></div></main><footer class="site-footer"><div class="container"><div class="footer-tagline">NEVER STOP BUILDING</div><div class="footer-socials"><a href="https://github.com/pandabb3356" target="_blank" rel="noopener noreferrer" aria-label="GitHub" class="social-icon"><svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="css-i6dzq1"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path></svg></a></div><div class="footer-cr"><p>&copy; 2026 Ken Huang — All Rights Reserved.</p><p>Built with <a href="https://astro.build" target="_blank" rel="noopener noreferrer">Astro</a></p></div></div></footer><script type="module">var e=new IntersectionObserver(e=>{e.forEach(e=>{e.isIntersecting&&e.target.classList.add(`visible`)})},{threshold:0,rootMargin:`0px 0px -8% 0px`});document.querySelectorAll(`.reveal`).forEach(t=>e.observe(t));</script></body></html>
